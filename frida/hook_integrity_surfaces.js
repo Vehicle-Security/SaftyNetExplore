@@ -18,6 +18,7 @@ const config = {
   showNativeCaller: true,
   showNativeBacktrace: false,
   nativeBacktraceLimit: 12,
+  logBinderTransact: true,
   logIoctl: true,
   logBinderIoctl: false,
   logNativeFileReads: false,
@@ -126,6 +127,14 @@ function byteArraySummary(byteArray) {
   }
 }
 
+function javaArrayLength(value) {
+  try {
+    return value ? value.length : 0;
+  } catch (e) {
+    return '<length error>';
+  }
+}
+
 function shouldLogProperty(name) {
   if (!name) return false;
   const key = String(name).toLowerCase();
@@ -215,6 +224,7 @@ function attachExport(name, callbacks) {
 }
 
 const fdPaths = {};
+const binderDescriptors = {};
 let nativeHooksInstalled = false;
 
 function installNativeHooksOnce() {
@@ -242,6 +252,19 @@ function shouldLogIoctl(path, caller) {
     c.indexOf('keymaster') !== -1 ||
     c.indexOf('trusty') !== -1 ||
     c.indexOf('citadel') !== -1;
+}
+
+function shouldLogBinderDescriptor(descriptor) {
+  if (!config.logBinderTransact || !descriptor) return false;
+
+  const d = String(descriptor).toLowerCase();
+  return d.indexOf('keystore') !== -1 ||
+    d.indexOf('keymint') !== -1 ||
+    d.indexOf('keymaster') !== -1 ||
+    d.indexOf('droidguard') !== -1 ||
+    d.indexOf('google.android.gms') !== -1 ||
+    d.indexOf('playintegrity') !== -1 ||
+    d.indexOf('integrity') !== -1;
 }
 
 function installNativeHooks() {
@@ -456,11 +479,41 @@ function installJavaHooks(attempt) {
       return 'ret=' + safeToString(ret);
     }
 
+    function packageInfoSummary(packageInfo) {
+      try {
+        if (!packageInfo) return '<null packageInfo>';
+        const parts = [
+          'package=' + safeToString(packageInfo.packageName.value),
+          'versionName=' + safeToString(packageInfo.versionName.value),
+        ];
+
+        try {
+          parts.push('longVersionCode=' + packageInfo.getLongVersionCode());
+        } catch (e) {
+          parts.push('versionCode=' + packageInfo.versionCode.value);
+        }
+
+        if (packageInfo.signatures.value) {
+          parts.push('signatures=' + javaArrayLength(packageInfo.signatures.value));
+        }
+
+        if (packageInfo.signingInfo.value) {
+          parts.push('signingInfo=true');
+        }
+
+        return parts.join(' ');
+      } catch (e) {
+        return safeToString(packageInfo);
+      }
+    }
+
     function certSummary(cert) {
       try {
         if (!cert) return '<null cert>';
-        const subject = cert.getSubjectDN ? cert.getSubjectDN() : '<unknown subject>';
-        const issuer = cert.getIssuerDN ? cert.getIssuerDN() : '<unknown issuer>';
+        const X509 = Java.use('java.security.cert.X509Certificate');
+        const x509 = Java.cast(cert, X509);
+        const subject = x509.getSubjectDN();
+        const issuer = x509.getIssuerDN();
         return 'subject=' + safeToString(subject) + ' issuer=' + safeToString(issuer);
       } catch (e) {
         return safeToString(cert);
@@ -509,11 +562,11 @@ function installJavaHooks(attempt) {
 
     ['android.app.ApplicationPackageManager', 'android.content.pm.PackageManager'].forEach(function (className) {
       hookOverloads(className, 'getPackageInfo', 'java:PackageManager', function (args, ret, threw, err, sig) {
-        return 'pkg=' + arg(args, 0) + ' flags=' + arg(args, 1) + ' ' + resultSummary(ret, threw, err);
+        return 'pkg=' + arg(args, 0) + ' flags=' + arg(args, 1) + ' ' + (threw ? 'threw=' + err : packageInfoSummary(ret));
       }, true);
 
       hookOverloads(className, 'getPackageArchiveInfo', 'java:PackageManager', function (args, ret, threw, err) {
-        return 'archive=' + arg(args, 0) + ' flags=' + arg(args, 1) + ' ' + resultSummary(ret, threw, err);
+        return 'archive=' + arg(args, 0) + ' flags=' + arg(args, 1) + ' ' + (threw ? 'threw=' + err : packageInfoSummary(ret));
       }, true);
     });
 
@@ -552,8 +605,37 @@ function installJavaHooks(attempt) {
       return 'params=' + arg(args, 0) + ' extra=' + arg(args, 1) + ' ' + resultSummary(ret, threw, err);
     }, true);
 
+    hookOverloads('java.security.KeyPairGenerator', 'generateKeyPair', 'java:KeyPairGenerator', function (args, ret, threw, err) {
+      return threw ? 'threw=' + err : 'keyPair=' + safeToString(ret);
+    }, true);
+
+    hookOverloads('android.security.keystore.KeyGenParameterSpec$Builder', '$init', 'java:KeyGenParameterSpec.Builder', function (args, ret, threw, err) {
+      return 'alias=' + arg(args, 0) + ' purposes=' + arg(args, 1) + ' ' + resultSummary(ret, threw, err);
+    }, true);
+
     hookOverloads('android.security.keystore.KeyGenParameterSpec$Builder', 'setAttestationChallenge', 'java:KeyGenParameterSpec.Builder', function (args, ret, threw, err) {
       return 'challenge=' + byteArraySummary(args[0]) + ' ' + resultSummary(ret, threw, err);
+    }, true);
+
+    hookOverloads('android.security.keystore.KeyGenParameterSpec$Builder', 'setDigests', 'java:KeyGenParameterSpec.Builder', function (args, ret, threw, err) {
+      return 'digests=' + safeToString(args[0]) + ' ' + resultSummary(ret, threw, err);
+    }, true);
+
+    hookOverloads('android.security.keystore.KeyGenParameterSpec$Builder', 'setAlgorithmParameterSpec', 'java:KeyGenParameterSpec.Builder', function (args, ret, threw, err) {
+      return 'params=' + arg(args, 0) + ' ' + resultSummary(ret, threw, err);
+    }, true);
+
+    hookOverloads('android.security.keystore.KeyGenParameterSpec$Builder', 'setIsStrongBoxBacked', 'java:KeyGenParameterSpec.Builder', function (args, ret, threw, err) {
+      return 'enabled=' + arg(args, 0) + ' ' + resultSummary(ret, threw, err);
+    }, true);
+
+    hookOverloads('android.security.keystore2.AndroidKeyStoreKeyPairGeneratorSpi', 'generateKeyPair', 'java:AndroidKeyStoreKeyPairGeneratorSpi', function (args, ret, threw, err) {
+      return threw ? 'threw=' + err : 'keyPair=' + safeToString(ret);
+    }, true);
+
+    hookOverloads('android.security.keystore2.AndroidKeyStoreSpi', 'engineGetCertificateChain', 'java:AndroidKeyStoreSpi', function (args, ret, threw, err) {
+      const count = !threw && ret ? ret.length : '<none>';
+      return 'alias=' + arg(args, 0) + ' count=' + count + ' ' + resultSummary(ret, threw, err);
     }, true);
 
     hookOverloads('java.security.cert.CertificateFactory', 'generateCertificate', 'java:CertificateFactory', function (args, ret, threw, err) {
@@ -568,6 +650,16 @@ function installJavaHooks(attempt) {
       return threw ? 'threw=' + err : 'publicKey=' + safeToString(ret);
     }, true);
 
+    ['com.android.org.conscrypt.OpenSSLX509Certificate', 'sun.security.x509.X509CertImpl'].forEach(function (className) {
+      hookOverloads(className, 'getEncoded', 'java:ConcreteX509Certificate', function (args, ret, threw, err) {
+        return threw ? 'threw=' + err : byteArraySummary(ret);
+      }, true);
+
+      hookOverloads(className, 'getPublicKey', 'java:ConcreteX509Certificate', function (args, ret, threw, err) {
+        return threw ? 'threw=' + err : 'publicKey=' + safeToString(ret);
+      }, true);
+    });
+
     hookOverloads('javax.net.ssl.X509TrustManager', 'checkServerTrusted', 'java:X509TrustManager', function (args, ret, threw, err) {
       const chainCount = args[0] ? args[0].length : '<none>';
       return 'chain=' + chainCount + ' authType=' + arg(args, 1) + ' ' + resultSummary(ret, threw, err);
@@ -577,6 +669,58 @@ function installJavaHooks(attempt) {
       const chainCount = args[0] ? args[0].length : '<none>';
       return 'chain=' + chainCount + ' authType=' + arg(args, 1) + ' host=' + arg(args, 2) + ' ' + resultSummary(ret, threw, err);
     }, true);
+
+    hookOverloads('java.lang.System', 'load', 'java:System', function (args, ret, threw, err) {
+      return 'path=' + arg(args, 0) + ' ' + resultSummary(ret, threw, err);
+    }, true);
+
+    hookOverloads('java.lang.System', 'loadLibrary', 'java:System', function (args, ret, threw, err) {
+      return 'library=' + arg(args, 0) + ' ' + resultSummary(ret, threw, err);
+    }, true);
+
+    const BinderProxy = useClass('android.os.BinderProxy');
+    if (BinderProxy && BinderProxy.getInterfaceDescriptor) {
+      BinderProxy.getInterfaceDescriptor.overloads.forEach(function (overload) {
+        overload.implementation = function () {
+          const ret = overload.apply(this, arguments);
+          try {
+            binderDescriptors[safeToString(this)] = safeToString(ret);
+          } catch (e) {
+            // Keep descriptor caching best-effort; the transact hook must stay quiet.
+          }
+          return ret;
+        };
+      });
+      console.log('[java] android.os.BinderProxy.getInterfaceDescriptor hooks installed (' + BinderProxy.getInterfaceDescriptor.overloads.length + ' overloads)');
+    }
+
+    if (BinderProxy && BinderProxy.transact) {
+      BinderProxy.transact.overloads.forEach(function (overload) {
+        const signature = overload.argumentTypes.map((t) => t.className).join(', ');
+        overload.implementation = function () {
+          const args = Array.prototype.slice.call(arguments);
+          const descriptor = binderDescriptors[safeToString(this)] || '<unknown>';
+
+          let ret;
+          let threw = false;
+          let err;
+          try {
+            ret = overload.apply(this, args);
+          } catch (e) {
+            threw = true;
+            err = e;
+          }
+
+          if (shouldLogBinderDescriptor(descriptor)) {
+            logJava('java:BinderProxy.transact', '(' + signature + ') descriptor=' + descriptor + ' code=' + arg(args, 0) + ' flags=' + arg(args, 3) + ' ' + resultSummary(ret, threw, err), true);
+          }
+
+          if (threw) throw err;
+          return ret;
+        };
+      });
+      console.log('[java] android.os.BinderProxy.transact hooks installed (' + BinderProxy.transact.overloads.length + ' overloads)');
+    }
 
     console.log('[java] comprehensive Java hooks installed');
     installNativeHooksOnce();
